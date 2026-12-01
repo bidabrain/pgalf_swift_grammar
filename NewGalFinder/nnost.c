@@ -278,9 +278,15 @@ typedef struct nearestneighbor{
 
 
 
+/* Insert into the distance-sorted list neighbor[0..npneigh-1], keeping at
+ * most Num_neighbor entries: shift i..min(npneigh,Num_neighbor-1)-1 up by one.
+ * (Was MIN(Num_neighbor,npneigh-1)-1, which while the list was filling
+ * dropped its last entry and exposed a zero slot, so maxdist2 became 0 and
+ * Find_Near returned the first particles of the tree walk instead of the
+ * nearest ones. Same form as the insert in the linked-list search below.) */
 #define INSERT(dist2, maxdist, maxdist2, npneigh, neighbor) do{\
 	for(i=0;i<npneigh;i++) if(neighbor[i].dist2>dist2) break;\
-	for(j=MIN(Num_neighbor,npneigh-1)-1;j>=i;j--) {\
+	for(j=MIN(npneigh,Num_neighbor-1)-1;j>=i;j--) {\
 		neighbor[j+1] = neighbor[j];\
 	}\
 	neighbor[i].dist2 = dist2;\
