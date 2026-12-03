@@ -371,7 +371,7 @@ def read_galaxy_centers(filename):
 _NO_CENTER_POS = -999999.0
 
 
-def galcenter_positions(center_file, galaxy_file=None):
+def galcenter_positions(center_file, galaxy_file=None, component="gal"):
     """GalCenter stellar centres as an (N, 3) array aligned with GALCATALOG.LIST
     order (NaN where a subhalo has no entry or no star particles).
 
@@ -379,6 +379,7 @@ def galcenter_positions(center_file, galaxy_file=None):
     number, subhalo number within that host), not by row order. The `gal`
     centre is a shrinking-sphere centre of the star particles (>30 stars;
     star centre of mass for 1-30), in the same cMpc/h units as GALFIND.DATA.
+    component="dmhalo" or "gas" returns that component's centre instead.
     """
     if galaxy_file is None:
         p = Path(center_file)
@@ -392,12 +393,160 @@ def galcenter_positions(center_file, galaxy_file=None):
     sid = cen["subhalo_id"].astype(np.int64)
     ok = (hid >= 0) & (hid < len(hosts)) & (sid >= 0)
     ok[ok] &= sid[ok] < nsub[hid[ok]]
-    xyz = cen["gal"][:, :3]
+    xyz = cen[component][:, :3]
     ok &= np.all(xyz > 0.5 * _NO_CENTER_POS, axis=1)
 
     out = np.full((len(galaxies), 3), np.nan)
     out[start[hid[ok]] + sid[ok]] = xyz[ok]
     return out
+
+
+# ---------------------------------------------------------------- BH masses
+_SINK_MASS_OFFSET = 48          # SinkType: x,y,z,vx,vy,vz (6 doubles), then mass
+
+
+def subhalo_max_sink_mass(filename, sizes=None):
+    """Mass of the most massive single sink (BH) particle in each subhalo of
+    GALFIND.DATA, aligned with GALCATALOG order (0 where there is none), in the
+    catalogue's Msun/h. The catalogue field `msink` is the SUM over all of a
+    subhalo's BHs; this returns the largest one (the central BH)."""
+    s_pm, s_gas = sizes if sizes else _detect_galfind_sizes(filename)
+    size = Path(filename).stat().st_size
+    out = []
+    with open(filename, "rb") as f:
+        while f.tell() < size:
+            halo_hdr = f.read(_GALFIND_HDR_BYTES)
+            if len(halo_hdr) < _GALFIND_HDR_BYTES:
+                break
+            nsub = int(np.frombuffer(halo_hdr, dtype="<i4", count=1)[0])
+            for _ in range(nsub):
+                hdr = f.read(_GALFIND_HDR_BYTES)
+                if len(hdr) < _GALFIND_HDR_BYTES:
+                    raise ValueError(f"Truncated subhalo header: {filename}")
+                c = np.frombuffer(hdr, dtype="<i4", count=6)
+                ndm, ngas, nsink, nst = int(c[0]), int(c[1]), int(c[2]), int(c[3])
+                f.seek(ndm * s_pm + ngas * s_gas, 1)
+                if nsink:
+                    block = f.read(nsink * _SINK_BYTES)
+                    if len(block) < nsink * _SINK_BYTES:
+                        raise ValueError(f"Truncated sink block: {filename}")
+                    rec = np.frombuffer(block, dtype=np.uint8).reshape(nsink, _SINK_BYTES)
+                    m = rec[:, _SINK_MASS_OFFSET:_SINK_MASS_OFFSET + 8].copy().view("<f8")
+                    out.append(float(m.max()))
+                else:
+                    out.append(0.0)
+                f.seek(nst * s_pm, 1)
+    return np.asarray(out, dtype=np.float64)
+
+
+# ---------------------------------------------------------------- FoF members
+# FoF_member_particle.NNNNN (opFoF, Treewalk.fof.ordered.c FWRITE): for every
+# FoF halo, in FoF_halo_cat order and without headers, its DM, gas, sink and
+# star records (DmType == StarType == PmType, GasType, SinkType). Record sizes
+# depend on the opFoF build flags and are AUTO-DETECTED from the file size and
+# the catalogue counts, then validated against the catalogue masses.
+# Fixed offsets: PmType x,y,z (doubles) at 0, mass (double) at 48; GasType
+# x,y,z (doubles) at 0, temp (float, K) at 56, mass (float) after the optional
+# chemistry fields (searched); SinkType x,y,z at 0, mass at 48.
+_GAS_TEMP_OFFSET = 56
+
+
+class FoFMembers:
+    """Random access to the member particles of each FoF halo.
+
+        hdr, fof = read_fof_catalog(".../FoF_halo_cat.00274")
+        mem = FoFMembers(".../FoF_member_particle.00274", fof)
+        p = mem.particles(i)     # dict of arrays for FoF halo row i
+
+    Positions in cMpc/h, masses in Msun/h, gas temperature in K (from the
+    internal energy with NewDD's fixed mean molecular weight)."""
+
+    def __init__(self, member_file, fof_halos, sizes=None):
+        self.file = str(member_file)
+        self.fof = fof_halos
+        self.n = {t: fof_halos["np" + t].astype(np.int64) for t in ("dm", "gas", "sink", "star")}
+        self.mm = np.memmap(self.file, dtype=np.uint8, mode="r")
+        if sizes is None:
+            sizes = self._detect_sizes()
+        self.s_pm, self.s_gas, self.gas_mass_off = sizes
+        per = (self.n["dm"] + self.n["star"]) * self.s_pm + self.n["gas"] * self.s_gas \
+            + self.n["sink"] * _SINK_BYTES
+        self.offset = np.concatenate(([0], np.cumsum(per))).astype(np.int64)
+        if self.offset[-1] != self.mm.size:
+            raise ValueError(f"{self.file}: size {self.mm.size} != expected {self.offset[-1]}")
+
+    def _detect_sizes(self):
+        size = self.mm.size
+        S = {t: int(v.sum()) for t, v in self.n.items()}
+        cands = []
+        for s_pm in range(56, 520, 8):
+            rem = size - S["sink"] * _SINK_BYTES - s_pm * (S["dm"] + S["star"])
+            if S["gas"] == 0:
+                if rem == 0:
+                    cands.append((s_pm, 64))
+                continue
+            if rem > 0 and rem % S["gas"] == 0 and 64 <= rem // S["gas"] <= 520:
+                cands.append((s_pm, rem // S["gas"]))
+        # validate on the most massive halo
+        i = int(np.argmax(self.fof["mass"]))
+        for s_pm, s_gas in cands:
+            self.s_pm, self.s_gas, self.gas_mass_off = s_pm, s_gas, None
+            per = (self.n["dm"] + self.n["star"]) * s_pm + self.n["gas"] * s_gas \
+                + self.n["sink"] * _SINK_BYTES
+            self.offset = np.concatenate(([0], np.cumsum(per))).astype(np.int64)
+            rec = self._records(i)
+            h = self.fof[i]
+            ok = all(abs(_f8(rec[t], _PM_MASS_OFFSET).sum() - h["m" + t]) <= 1e-6 * max(h["m" + t], 1.0)
+                     for t in ("dm", "star"))
+            if not ok:
+                continue
+            if self.n["gas"][i] == 0:
+                return s_pm, s_gas, s_gas - 4
+            for off in range(60, s_gas - 3, 4):
+                v = _f4(rec["gas"], off).astype(np.float64).sum()
+                if abs(v - h["mgas"]) <= 1e-3 * h["mgas"]:
+                    return s_pm, s_gas, off
+        raise ValueError(f"could not determine FoF_member_particle record layout of {self.file}")
+
+    def _records(self, i):
+        o = int(self.offset[i])
+        out = {}
+        for t, s in (("dm", self.s_pm), ("gas", self.s_gas), ("sink", _SINK_BYTES), ("star", self.s_pm)):
+            k = int(self.n[t][i])
+            out[t] = self.mm[o:o + k * s].reshape(k, s)
+            o += k * s
+        return out
+
+    def particles(self, i):
+        """Member particles of FoF halo row i (FoF_halo_cat order)."""
+        r = self._records(i)
+        return {
+            "dm_pos": _f8(r["dm"], 0, 3), "dm_mass": _f8(r["dm"], _PM_MASS_OFFSET),
+            "gas_pos": _f8(r["gas"], 0, 3), "gas_mass": _f4(r["gas"], self.gas_mass_off).astype(np.float64),
+            "gas_temp": _f4(r["gas"], _GAS_TEMP_OFFSET).astype(np.float64),
+            "sink_pos": _f8(r["sink"], 0, 3), "sink_mass": _f8(r["sink"], _SINK_MASS_OFFSET),
+            "star_pos": _f8(r["star"], 0, 3), "star_mass": _f8(r["star"], _PM_MASS_OFFSET),
+        }
+
+
+def _f8(rec, off, n=1):
+    a = np.ascontiguousarray(rec[:, off:off + 8 * n]).view("<f8")
+    return a.reshape(len(rec), n) if n > 1 else a.reshape(len(rec))
+
+
+def _f4(rec, off):
+    return np.ascontiguousarray(rec[:, off:off + 4]).view("<f4").reshape(len(rec))
+
+
+def fof_rows_of_hosts(fof_halos, hosts):
+    """Row in FoF_halo_cat of every GALCATALOG host (hosts are a subset of the
+    FoF halos, in a different order; matched by identical position and mass).
+    Returns an int array aligned with `hosts` (-1 if unmatched)."""
+    key = lambda x, y, z, m: (round(float(x), 6), round(float(y), 6), round(float(z), 6),
+                              round(float(np.log10(m)), 6) if m > 0 else 0.0)
+    index = {key(h["x"], h["y"], h["z"], h["mass"]): i for i, h in enumerate(fof_halos)}
+    return np.array([index.get(key(h["x"], h["y"], h["z"], h["totm"]), -1) for h in hosts],
+                    dtype=np.int64)
 
 
 def main():

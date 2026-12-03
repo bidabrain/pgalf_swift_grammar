@@ -72,11 +72,20 @@ def baldry2012(logM_msun):
     return _schechter(logM_msun, 10.66, 3.96e-3, -0.35, 0.79e-3, -1.47)
 
 
-def driver2022(logM_msun):
+# Driver+2022 Tables 6/7 do NOT include the renormalisation of GAMA to the SDSS
+# volume (x1.159, cosmic variance) or the evolution to z=0 (x1.039); their
+# Section 6 says to add log10(1.159*1.039) = 0.0807 dex to phi. COLIBRE
+# (Chaikin+25) uses it too.
+DRIVER2022_RENORM_DEX = 0.0807
+
+
+def driver2022(logM_msun, renorm_dex=DRIVER2022_RENORM_DEX):
     """Driver+2022 GAMA DR4 z<0.1 total GSMF [Mpc^-3 dex^-1], Msun (h=0.7).
     Double-Schechter, Table 7 'All': logM*=10.745, logphi1*=-2.437, a1=-0.466,
-    logphi2*=-3.201, a2=-1.530."""
-    return _schechter(logM_msun, 10.745, 10 ** -2.437, -0.466, 10 ** -3.201, -1.530)
+    logphi2*=-3.201, a2=-1.530, times 10**renorm_dex (SDSS + z=0 correction;
+    pass 0 for the raw table values)."""
+    return 10.0 ** renorm_dex * _schechter(logM_msun, 10.745, 10 ** -2.437, -0.466,
+                                           10 ** -3.201, -1.530)
 
 
 def davidzon2017(logM_msun, redshift):
@@ -212,7 +221,7 @@ def overlay_calib(ax, xrange, h, z, which):
             label += f"  [!! snapshot z={z:.2g}]"
     elif which == "driver2022":
         phi_mpc = driver2022(logM_msun)
-        label = "Driver+2022 (GAMA DR4, z<0.1)"
+        label = "Driver+2022 (GAMA DR4, z<0.1, +0.0807 dex)"
         if abs(z) > 0.5:
             label += f"  [!! snapshot z={z:.2g}]"
     elif which == "davidzon2017":
