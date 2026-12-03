@@ -110,9 +110,14 @@ expects (`snap_0042.hdf5`) automatically by the driver script:
   (OOM / `libgomp: Thread creation failed`).
 
 Output per snapshot `NNNNN` → `<out_dir>/FoF_Data/FoF.NNNNN/`:
-`FoF_halo_cat.NNNNN` (halos), `GALCATALOG.LIST.NNNNN` (galaxies/subhalos),
-`GALFIND.DATA.NNNNN` (per-subhalo member particles), `GALFIND.CENTER.NNNNN`
-(centers). See `read_pgalf_catalog.py` for the formats.
+`FoF_halo_cat.NNNNN` (halos), `FoF_member_particle.NNNNN` (all particles of
+every FoF halo), `GALCATALOG.LIST.NNNNN` (galaxies/subhalos),
+`GALFIND.DATA.NNNNN` (per-subhalo bound particles), `GALFIND.CENTER.NNNNN`
+(centers). See `read_pgalf_catalog.py` for the formats and the Python reader
+below.
+
+Note: the `hubble` field of the `FoF_halo_cat` header is **H0** (e.g. 69.33),
+not h; use `h = hubble / 100` when converting Msun/h and cMpc/h.
 
 Size cuts with the default build: opFoF keeps FoF groups with ≥20 particles
 (all types, `MinNumMem` in `opFoF/fof.h`), and gfind only processes hosts with
@@ -206,6 +211,45 @@ python plot_stellar_halo_relation.py --root <out_dir> --snapshot 274 \
   `GALCATALOG.LIST`, so no edits are needed after a rebuild. A
   `Truncated subhalo header` error means an old (pre-`3d0b545`) reader with
   hard-coded sizes: `git pull`.
+- `--calib driver2022` draws the Driver+2022 GAMA DR4 double-Schechter fit
+  (Table 7, "All") **plus 0.0807 dex**: Driver+22 (Section 6) say their Tables
+  6 and 7 exclude the renormalisation of GAMA to the SDSS volume (×1.159) and
+  the evolution to z=0 (×1.039), log10(1.159 × 1.039) = 0.0807. COLIBRE and
+  the emulator_grammar calibration use the same target.
+  `driver2022(logM, renorm_dex=0)` gives the raw table fit (plots made before
+  `41893f5` show that one).
+
+### 8. Python reader (`read_pgalf_catalog.py`)
+
+| Function | Returns |
+|---|---|
+| `read_fof_catalog(FoF_halo_cat)` | header dict (`hubble` = H0) and the FoF halo records (positions cMpc/h, masses Msun/h) |
+| `read_galaxy_catalog(GALCATALOG.LIST)` | hosts, subhalos, host index of every subhalo |
+| `galcenter_positions(GALFIND.CENTER, component="gal")` | GalCenter centre of every subhalo, aligned with GALCATALOG; `component="dmhalo"` or `"gas"` for the DM or gas centre |
+| `aperture_stellar_mass(GALFIND.DATA, radius, box)` | M* within a 3D aperture of every subhalo |
+| `subhalo_max_sink_mass(GALFIND.DATA)` | mass of the most massive single BH of every subhalo (the catalogue field `msink` is the **sum** over all BHs of a subhalo) |
+| `lowres_mass_fraction(GALFIND.DATA)` | low-res DM mass fraction (zoom runs) |
+| `fof_rows_of_hosts(fof, hosts)` | `FoF_halo_cat` row of every GALCATALOG host (hosts are a subset in a different order; matched by position and mass) |
+| `FoFMembers(FoF_member_particle, fof).particles(i)` | all member particles of FoF halo row `i`: positions, masses, gas temperature (K), BH masses |
+
+`FoF_member_particle` holds, for every FoF halo in `FoF_halo_cat` order and
+without headers, its DM, gas, sink and star records (opFoF `FWRITE`). Record
+sizes depend on the opFoF build flags; `FoFMembers` detects them from the file
+size and the catalogue counts and checks particle masses against the
+catalogue (default build: 184 B for DM/stars, 152 B for gas with the mass at
+byte 116 and the temperature at byte 56, 168 B for sinks). The temperature is
+NewDD's conversion of the internal energy with a fixed mean molecular weight.
+Unlike `GALFIND.DATA` (bound particles only) it includes every FoF member, so
+it is the input for spherical-overdensity masses (M200c, M500c) and halo gas
+fractions; emulator_grammar's `measure_halos.py` uses it this way.
+
+```python
+from read_pgalf_catalog import read_fof_catalog, FoFMembers
+hdr, fof = read_fof_catalog(".../FoF.00274/FoF_halo_cat.00274")
+h = hdr["hubble"] / 100
+p = FoFMembers(".../FoF.00274/FoF_member_particle.00274", fof).particles(0)
+p["gas_pos"], p["gas_mass"], p["gas_temp"], p["sink_mass"]   # cMpc/h, Msun/h, K, Msun/h
+```
 
 ---
 
