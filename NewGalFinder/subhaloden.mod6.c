@@ -530,9 +530,14 @@ int GetShellParticleFromRestParticleLIST(SimpleBasicParticleType  *bp,int np,int
 	float cx,cy,cz,tmpx,tmpy,tmpz,tidalr2,dist2;
 
 	nmem = 0;
-	/* Include shell particles that are not bound to any halos. */
+	/* Include shell particles that are not bound to any halos. Skip those
+	 * already flagged REMAINING: MULTIHALOSHELL flags the particles a
+	 * previous core of this shell left unbound as REMAINING, and the loop
+	 * below adds every REMAINING particle. Without the check they were
+	 * listed twice, and the list (np entries) overflowed once the unbound
+	 * shell particles plus the REMAINING ones exceeded np. */
 	for(i=0;i<NSHELL2P(ishell);i++)
-		if(IS_BOUND((bid=SHELL2P(ishell)[i]))==NOT) plist[nmem++] = bid;
+		if(IS_BOUND((bid=SHELL2P(ishell)[i]))==NOT && IS_REMAINING(bid)==NOT) plist[nmem++] = bid;
 	for(i=0;i<np;i++) if(IS_REMAINING(i) != NOT) plist[nmem++] = i;
 
 	cx = icore->cx; cy = icore->cy; cz = icore->cz;
